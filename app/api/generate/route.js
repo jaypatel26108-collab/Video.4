@@ -1,4 +1,4 @@
-import { BASE, headers, checkAuth, json } from "../../../lib/veo";
+import { BASE, orHeaders, checkAuth, json } from "../../../lib/veo";
 import { enhancePrompt, SCENES } from "../../../lib/prompt";
 
 export const maxDuration = 60;
@@ -7,37 +7,34 @@ export async function POST(req) {
   if (!checkAuth(req)) return json({ error: "Wrong or missing password (set APP_PASSWORD on Vercel)" }, 401);
   try {
     const form = await req.formData();
-    const sceneKey = form.get("scene");
-    const scene = SCENES[sceneKey];
-    const custom = (form.get("prompt") || "").toString().trim();
-    const prompt = custom || scene?.prompt;
+    const model = (form.get("model") || "").toString();
+    if (!/^[\w.\-]+\/[\w.\-]+$/.test(model)) return json({ error: "Pick a model" }, 400);
+    const scene = SCENES[form.get("scene")];
+    const prompt = (form.get("prompt") || "").toString().trim() || scene?.prompt;
     if (!prompt) return json({ error: "Pick a scene or write a prompt" }, 400);
     const style = form.get("style") || scene?.style || "thriller";
-    const aspect = ["16:9", "9:16"].includes(form.get("aspect")) ? form.get("aspect") : "16:9";
-    const duration = [4, 6, 8].includes(Number(form.get("duration"))) ? Number(form.get("duration")) : 8;
-    const resolution = form.get("resolution") === "1080p" ? "1080p" : "720p";
+
+    const body = { model };
+    const duration = Number(form.get("duration"));
+    if (duration) body.duration = duration;
+    if (form.get("resolution")) body.resolution = form.get("resolution").toString();
+    if (form.get("aspect")) body.aspect_ratio = form.get("aspect").toString();
 
     const face = form.get("face");
-    const instance = {};
+    let hasFace = false;
     if (face && typeof face === "object" && face.size > 0) {
-      const buf = Buffer.from(await face.arrayBuffer());
-      instance.image = { bytesBase64Encoded: buf.toString("base64"), mimeType: face.type || "image/jpeg" };
+      const b64 = Buffer.from(await face.arrayBuffer()).toString("base64");
+      const img = { type: "image_url", image_url: { url: `data:${face.type || "image/jpeg"};base64,${b64}` } };
+      if (form.get("faceMode") === "first") body.frame_images = [{ ...img, frame_type: "first_frame" }];
+      else body.input_references = [img];
+      hasFace = true;
     }
-    instance.prompt = enhancePrompt(prompt, style, !!instance.image);
+    body.prompt = enhancePrompt(prompt, style, hasFace);
 
-    const model = process.env.VEO_MODEL || "veo-3.1-generate-preview";
-    const r = await fetch(`${BASE}/models/${model}:predictLongRunning`, {
-      method: "POST",
-      headers: headers(),
-      body: JSON.stringify({
-        instances: [instance],
-        parameters: { aspectRatio: aspect, durationSeconds: duration, resolution },
-      }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) return json({ error: data?.error?.message || `Veo error ${r.status}` }, r.status);
-    if (!data.name) return json({ error: "Veo returned no operation" }, 502);
-    return json({ operation: data.name });
+    const r = await fetch(`${BASE}/videos`, { method: "POST", headers: orHeaders(), body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return json({ error: d?.error?.message || d?.error || `OpenRouter error ${r.status}` }, r.status);
+    return json({ id: d.id });
   } catch (e) {
     return json({ error: e.message }, 500);
   }
